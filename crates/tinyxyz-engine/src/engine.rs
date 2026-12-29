@@ -118,6 +118,11 @@ pub fn intent_allowed_when_paused(intent: &OrderIntent, paused: bool) -> bool {
     !paused || intent.is_risk_reducing()
 }
 
+/// Pure gating helper: without a synced order book (reconnect, sequence gap), only risk-reducing intents pass.
+pub fn intent_allowed_on_book(intent: &OrderIntent, book_synced: bool) -> bool {
+    book_synced || intent.is_risk_reducing()
+}
+
 pub struct Engine {
     cfg: EngineConfig,
     client: Arc<TinyClient>,
@@ -528,7 +533,12 @@ impl Engine {
                         break;
                     }
 
-                    // 4. Evaluate strategy across all tracked markets.
+                    // 4. Evaluate strategy across all tracked markets. The last book stays readable while a
+                    // market is out of sync, so check sync first: a book read afterwards is at least that new.
+                    let synced: HashSet<&String> = market_ids
+                        .iter()
+                        .filter(|id| market_stream.is_ready(id))
+                        .collect();
                     let books = market_stream.books_snapshot();
                     let mut pending_submits: Vec<(OrderIntent, BookTop)> = Vec::new();
                     for mid in &market_ids {
@@ -572,7 +582,9 @@ impl Engine {
                             has_traded: traded_markets.contains(mid),
                         };
                         for intent in self.strategy.on_tick(&view) {
-                            pending_submits.push((intent, book));
+                            if intent_allowed_on_book(&intent, synced.contains(mid)) {
+                                pending_submits.push((intent, book));
+                            }
                         }
                     }
 
@@ -964,7 +976,7 @@ mod tests {
     use tinyxyz::units::{Kind, Outcome};
 
     #[test]
-    fn paused_engine_blocks_entries_but_allows_stop_exits() {
+    fn paused_engine_or_unsynced_book_blocks_entries_but_allows_stop_exits() {
         let enter = OrderIntent::Enter {
             market_id: "0x1".into(),
             outcome: Outcome::Yes,
@@ -983,5 +995,9 @@ mod tests {
         assert!(intent_allowed_when_paused(&enter, false));
         assert!(!intent_allowed_when_paused(&enter, true));
         assert!(intent_allowed_when_paused(&exit, true));
+
+        assert!(intent_allowed_on_book(&enter, true));
+        assert!(!intent_allowed_on_book(&enter, false));
+        assert!(intent_allowed_on_book(&exit, false));
     }
 }
