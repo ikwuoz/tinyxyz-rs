@@ -1,7 +1,7 @@
 //! Realistic paper-trading [`ExecutionVenue`] using exact Tiny fee math and live book crossing.
 
 use std::collections::{HashMap, VecDeque};
-use tinyxyz::fees::estimate_order_cost;
+use tinyxyz::fees::{estimate_order_cost, taker_fee};
 use tinyxyz::units::{Side, yes_order_from_outcome};
 
 use crate::types::{BookTop, ExecutionEvent, MarketWindow, OrderIntent, PositionSnapshot};
@@ -136,9 +136,13 @@ impl ExecutionVenue for PaperVenue {
                             });
                         return Ok(());
                     }
+                    let shares_micro = self.positions.get(market_id).map_or(0, |p| p.shares_micro);
+                    let fee = taker_fee(window.fee_terms, shares_micro, bid_ppm)
+                        .map_err(|e| format!("fee estimate failed: {e}"))?;
                     if let Some(pos) = self.positions.remove(market_id) {
                         let shares = pos.shares_micro as f64 / 1_000_000.0;
-                        let recovered_usd = shares * (f64::from(bid_ppm) / 1_000_000.0);
+                        let recovered_usd =
+                            shares * (f64::from(bid_ppm) / 1_000_000.0) - fee as f64 / 1_000_000.0;
                         let net_pnl_usd = recovered_usd - pos.cost_usd;
                         self.cash_usd += recovered_usd;
                         self.pending_events.push_back(ExecutionEvent::StopFilled {
@@ -319,6 +323,7 @@ mod tests {
         let _ = venue.poll_events(500_000, &HashMap::new(), &windows).await;
 
         let shares = venue.positions().get(&w.market_id).unwrap().shares_micro;
+        let cash_before_stop = venue.cash_usd();
         let stop = OrderIntent::ExitReduceOnly {
             market_id: w.market_id.clone(),
             outcome: Outcome::Yes,
@@ -348,5 +353,8 @@ mod tests {
         assert!(venue.positions().is_empty());
         // Lost less than full $2 stake because stop recovered 40c/share!
         assert!(venue.cash_usd() > 18.8 && venue.cash_usd() < 20.0);
+        // The exit is a taker sale: 40c a share less 250 bps * p * (1 - p) = 0.6c a share.
+        let per_share = (venue.cash_usd() - cash_before_stop) / (shares as f64 / 1_000_000.0);
+        assert!((per_share - 0.394).abs() < 1e-4, "got {per_share}");
     }
 }
