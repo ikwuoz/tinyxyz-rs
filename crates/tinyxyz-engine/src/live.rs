@@ -8,7 +8,7 @@ use std::time::Duration;
 use tinyxyz::client::{OrderInput, PlaceResult, TinyClient};
 use tinyxyz::units::{Kind, Outcome, Side, complement_price, ppm_to_cents, yes_order_from_outcome};
 use tinyxyz::user_stream::{UserStreamEvent, UserStreamHandle};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{error, info, warn};
 
 use crate::types::{BookTop, ExecutionEvent, MarketWindow, OrderIntent, PositionSnapshot};
@@ -18,6 +18,9 @@ use crate::vol::compute_shares_micro;
 /// Default grace period (ms) past `close_ms` before clearing a live open position whose
 /// `UserStream` settlement event was missed during a network drop.
 pub const STALE_SETTLEMENT_TIMEOUT_MS: u64 = 30_000;
+
+/// Pause (ms) before a stop that was canceled unfilled or rejected may be sent again.
+pub const STOP_RETRY_COOLDOWN_MS: u64 = 1_000;
 
 enum RawUserUpdate {
     Filled {
@@ -29,10 +32,51 @@ enum RawUserUpdate {
     CanceledUnfilled {
         market_id: String,
     },
+    Rejected {
+        market_id: String,
+    },
     Settled {
         market_id: String,
         payout_ppm: u32,
     },
+}
+
+/// Next user-stream event, or `None` once the stream is closed.
+///
+/// A lagged receiver has lost events but is still usable, so it must not end the forwarding task.
+async fn next_user_event(rx: &mut broadcast::Receiver<UserStreamEvent>) -> Option<UserStreamEvent> {
+    loop {
+        match rx.recv().await {
+            Ok(ev) => return Some(ev),
+            Err(broadcast::error::RecvError::Lagged(missed)) => {
+                error!(
+                    target: "tinyxyz::live",
+                    missed,
+                    "user-ws receiver lagged; events were lost, check open positions"
+                );
+            }
+            Err(broadcast::error::RecvError::Closed) => return None,
+        }
+    }
+}
+
+/// Clears `stop_sent` on open positions whose stop retry is due, so the strategy can send a new stop.
+fn rearm_due_stops(
+    positions: &mut HashMap<String, PositionSnapshot>,
+    stop_retry_at: &mut HashMap<String, u64>,
+    now_ms: u64,
+) {
+    stop_retry_at.retain(|market_id, due_ms| {
+        let Some(pos) = positions.get_mut(market_id) else {
+            return false;
+        };
+        if now_ms < *due_ms {
+            return true;
+        }
+        pos.stop_sent = false;
+        warn!(target: "tinyxyz::live", slug = %pos.slug, "stop did not fill; re-armed");
+        false
+    });
 }
 
 /// Pure reconciliation helper: removes live positions expired beyond `close_ms + timeout_ms`
@@ -61,6 +105,7 @@ pub struct TinyLiveVenue {
     user_stream: UserStreamHandle,
     user_rx: mpsc::Receiver<RawUserUpdate>,
     positions: HashMap<String, PositionSnapshot>,
+    stop_retry_at: HashMap<String, u64>,
     heartbeat_stop_tx: Option<watch::Sender<bool>>,
     heartbeat_active: bool,
     cancel_on_shutdown: bool,
@@ -86,7 +131,7 @@ impl TinyLiveVenue {
         let (tx, user_rx) = mpsc::channel::<RawUserUpdate>(256);
 
         tokio::spawn(async move {
-            while let Ok(ev) = urx.recv().await {
+            while let Some(ev) = next_user_event(&mut urx).await {
                 match ev {
                     UserStreamEvent::Live => {
                         info!(target: "tinyxyz::live", "user-ws authenticated")
@@ -137,6 +182,11 @@ impl TinyLiveVenue {
                                 let _ = tx
                                     .send(RawUserUpdate::CanceledUnfilled { market_id: mid })
                                     .await;
+                            } else if ue.event_type == "order"
+                                && status == "rejected"
+                                && !mid.is_empty()
+                            {
+                                let _ = tx.send(RawUserUpdate::Rejected { market_id: mid }).await;
                             } else if ue.event_type == "trade"
                                 && status == "matched"
                                 && !mid.is_empty()
@@ -213,6 +263,7 @@ impl TinyLiveVenue {
             user_stream,
             user_rx,
             positions: HashMap::new(),
+            stop_retry_at: HashMap::new(),
             heartbeat_stop_tx,
             heartbeat_active,
             cancel_on_shutdown,
@@ -221,6 +272,14 @@ impl TinyLiveVenue {
 
     pub fn client(&self) -> &Arc<TinyClient> {
         &self.client
+    }
+
+    /// Schedules a retry if `market_id` has an open position with a stop in flight.
+    fn schedule_stop_retry(&mut self, market_id: String, now_ms: u64) {
+        if self.positions.get(&market_id).is_some_and(|p| p.stop_sent) {
+            self.stop_retry_at
+                .insert(market_id, now_ms.saturating_add(STOP_RETRY_COOLDOWN_MS));
+        }
     }
 }
 
@@ -361,9 +420,14 @@ impl ExecutionVenue for TinyLiveVenue {
             while let Ok(upd) = self.user_rx.try_recv() {
                 match upd {
                     RawUserUpdate::CanceledUnfilled { market_id } => {
-                        if !self.positions.contains_key(&market_id) {
+                        if self.positions.contains_key(&market_id) {
+                            self.schedule_stop_retry(market_id, now_ms);
+                        } else {
                             out.push(ExecutionEvent::CanceledUnfilled { market_id });
                         }
+                    }
+                    RawUserUpdate::Rejected { market_id } => {
+                        self.schedule_stop_retry(market_id, now_ms);
                     }
                     RawUserUpdate::Filled {
                         market_id,
@@ -460,6 +524,8 @@ impl ExecutionVenue for TinyLiveVenue {
                 }
             }
 
+            rearm_due_stops(&mut self.positions, &mut self.stop_retry_at, now_ms);
+
             // Stale settlement fallback: if UserStream dropped right at close and missed the
             // `position` event, clear the expired slot so balance polling resumes immediately.
             let cleared = reconcile_expired_live_positions(
@@ -520,6 +586,116 @@ impl ExecutionVenue for TinyLiveVenue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MARKET: &str = "0xabc";
+
+    /// A venue that is not connected: updates are injected through the returned sender.
+    fn offline_venue(stop_sent: bool) -> (TinyLiveVenue, mpsc::Sender<RawUserUpdate>) {
+        let client = TinyClient::new(None, None, None, None, None).unwrap();
+        let user_stream = UserStreamHandle::spawn(Arc::clone(&client), Vec::new());
+        let (tx, user_rx) = mpsc::channel(8);
+        let position = PositionSnapshot {
+            market_id: MARKET.to_string(),
+            slug: "btc-15m-test".to_string(),
+            outcome: Outcome::Yes,
+            strike: 90_000.0,
+            close_ms: 900_000,
+            shares_micro: 3_000_000,
+            cost_usd: 2.0,
+            stop_sent,
+        };
+        let venue = TinyLiveVenue {
+            client,
+            user_stream,
+            user_rx,
+            positions: HashMap::from([(MARKET.to_string(), position)]),
+            stop_retry_at: HashMap::new(),
+            heartbeat_stop_tx: None,
+            heartbeat_active: false,
+            cancel_on_shutdown: false,
+        };
+        (venue, tx)
+    }
+
+    async fn poll(venue: &mut TinyLiveVenue, now_ms: u64) -> Vec<ExecutionEvent> {
+        venue
+            .poll_events(now_ms, &HashMap::new(), &HashMap::new())
+            .await
+    }
+
+    async fn assert_stop_rearms_after(update: RawUserUpdate) {
+        let (mut venue, tx) = offline_venue(true);
+        assert!(tx.send(update).await.is_ok());
+
+        assert!(poll(&mut venue, 10_000).await.is_empty());
+        assert!(venue.positions[MARKET].stop_sent, "waits for the cooldown");
+
+        poll(&mut venue, 10_000 + STOP_RETRY_COOLDOWN_MS).await;
+        assert!(!venue.positions[MARKET].stop_sent, "stop can be sent again");
+
+        // The retried stop is in flight now: nothing may re-arm it a second time.
+        venue.mark_stop_sent(MARKET);
+        poll(&mut venue, 10_000 + 5 * STOP_RETRY_COOLDOWN_MS).await;
+        assert!(venue.positions[MARKET].stop_sent);
+    }
+
+    #[tokio::test]
+    async fn stop_canceled_unfilled_is_rearmed_after_cooldown() {
+        assert_stop_rearms_after(RawUserUpdate::CanceledUnfilled {
+            market_id: MARKET.to_string(),
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rejected_stop_is_rearmed_after_cooldown() {
+        assert_stop_rearms_after(RawUserUpdate::Rejected {
+            market_id: MARKET.to_string(),
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn stop_filled_during_cooldown_is_not_retried() {
+        let (mut venue, tx) = offline_venue(true);
+        let canceled = RawUserUpdate::CanceledUnfilled {
+            market_id: MARKET.to_string(),
+        };
+        assert!(tx.send(canceled).await.is_ok());
+        poll(&mut venue, 10_000).await;
+
+        let filled = RawUserUpdate::Filled {
+            market_id: MARKET.to_string(),
+            side: Side::Sell,
+            price_ppm: 400_000,
+            shares_micro: 3_000_000,
+        };
+        assert!(tx.send(filled).await.is_ok());
+        let events = poll(&mut venue, 10_100).await;
+        assert!(matches!(
+            events.as_slice(),
+            [ExecutionEvent::StopFilled { .. }]
+        ));
+        assert!(venue.positions.is_empty());
+        assert!(venue.stop_retry_at.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lagged_user_stream_keeps_forwarding() {
+        let (tx, mut rx) = broadcast::channel(2);
+        for i in 0..5 {
+            assert!(tx.send(UserStreamEvent::Error(i.to_string())).is_ok());
+        }
+        // Events 0-2 were overwritten; 3 and 4 must still arrive.
+        for expected in ["3", "4"] {
+            match next_user_event(&mut rx).await {
+                Some(UserStreamEvent::Error(e)) => assert_eq!(e, expected),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        drop(tx);
+        assert!(next_user_event(&mut rx).await.is_none());
+    }
 
     #[test]
     fn stale_settlement_reconciliation_clears_only_expired_positions() {
